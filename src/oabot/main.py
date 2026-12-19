@@ -14,7 +14,7 @@ import re
 from datetime import datetime
 from copy import deepcopy
 import os
-from .arguments import template_arg_mappings, get_value
+from .arguments import template_arg_mappings, get_value, pmc_argument
 from .ranking import sort_links, is_blacklisted, is_no_subscription
 from .settings import *
 from .ondiskcache import OnDiskCache
@@ -175,6 +175,8 @@ class TemplateEdit(object):
             return
 
         # We found an OA link!
+        # Preserve any independent changes proposed before choosing a link.
+        prior_change = self.proposed_change
         self.proposed_link = link
         # If the parameter is not present yet, add it
         self.classification = 'link_added'
@@ -196,14 +198,17 @@ class TemplateEdit(object):
                 change['new_'+argmap.name] = (match,link)
 
                 self.classification = 'already_present'
-                if argmap.name == 'hdl' and not self.template.has('hdl-access'):
+                if (argmap.name == 'hdl' and current_value == match
+                        and not self.template.has('hdl-access')):
                     self.proposed_change += "hdl-access=free|"
                     # don't change anything else
                     # TODO: Consider still adding PMC if available
                     return
                 if argmap.name == 'url':
                     # We may want to change the URL. Propose it after cleanup.
-                    for param in ['url-access', 'url-status', 'archive-url', 'archive-date', 'archiveurl', 'archivedate', 'accessdate']:
+                    for param in ['url-access', 'url-status', 'archive-url',
+                                  'archive-date', 'archiveurl', 'archivedate',
+                                  'access-date', 'accessdate', 'dead-url', 'deadurl']:
                         # Override existing URL archival parameters only if present.
                         if self.template.has(param):
                             self.proposed_change += f"{param}=|"
@@ -220,19 +225,19 @@ class TemplateEdit(object):
             break
 
         # If we are going to add an URL, check it's not probably redundant
-        if self.proposed_change.startswith('url'):
+        if argument_found and argmap.name == 'url':
             hdl = get_value(self.template, 'hdl')
-            old_url = get_value(self.template, 'url')
+            old_url = argmap.get(self.template)
             if old_url:
-                old_url = old_url.strip()
-                self.keep_existing_url(old_url)
-                # Nothing left to check. The new link seems good to use.
+                if self.keep_existing_url(old_url):
+                    # Keep the old URL and its metadata; retain unrelated edits.
+                    self.proposed_change = prior_change
+                    return
                 self.classification = 'link_replaced'
-            if hdl and hdl in self.proposed_change:
-                # Don't actually add the URL but mark the hdl as seemingly OA
-                # and hope that the templates will later linkify it
+            if hdl and hdl in link:
+                # Don't add a redundant URL or clear its existing metadata.
                 self.classification = "already_open"
-                self.proposed_change = "hdl-access=free"
+                self.proposed_change = prior_change + "hdl-access=free|"
 
 
     def update_template(self, change):
@@ -244,7 +249,19 @@ class TemplateEdit(object):
             raise ValueError('invalid change')
         param = bits[0].lower().strip()
         value = bits[1].strip()
-        
+
+        # An empty proposal explicitly removes a parameter; do not leave empty
+        # archive/access fields or create a missing empty parameter.
+        if not value:
+            if self.template.has(param):
+                self.template.remove(param)
+            return
+
+        # URL is a legacy alias recognized by the URL argument mapping.
+        # Normalize it to url when replacing the link.
+        if param == 'url' and self.template.has('URL'):
+            self.template.remove('URL')
+
         # Escape various characters in Wikicode
         value = value.replace(' ', '%20')
         value = value.replace('|', '{{!}}')
@@ -258,7 +275,8 @@ class TemplateEdit(object):
             return
 
         # Avoid proposing e.g. a direct PDF URL from the same domain we already link
-        if urlparse(url).hostname in self.proposed_change:
+        hostname = urlparse(url).hostname
+        if hostname and hostname in self.proposed_change:
             self.proposed_change = ""
             self.classification = "already_open"
             return True
@@ -306,15 +324,16 @@ def get_oa_link(paper, doi=None, only_unpaywall=True):
             email = '{}@{}.in'.format('contact', 'dissem')
             try:
                 req = requests.get('https://api.unpaywall.org/v2/:{}'.format(doi), params={'email':email}, timeout=10)
-                resp = req.json()
+                payload = req.json()
+                if not isinstance(payload, dict):
+                    raise ValueError('Unpaywall response is not an object')
+                resp = payload
                 sleep(0.15)
             except ValueError:
-                sleep(10)
                 attempts += 1
                 if attempts >= 3:
-                    break
-                else:
-                    continue
+                    return None, "unknown"
+                sleep(10)
 
         # Default to Unpaywall's OA status
         if resp:
@@ -325,14 +344,14 @@ def get_oa_link(paper, doi=None, only_unpaywall=True):
 
         # If we have Unpaywall data, use it and prefer identifiers.
         boa = resp.get('best_oa_location', None)
-        if boa and boa['host_type'] == 'publisher':
+        if boa and boa.get('host_type') == 'publisher':
             # If we're coming from the DOI rather add doi-access=free
             # Avoid getting publisher URLs from Unpaywall or elsewhere
-            if len(resp.get('oa_locations', [])) <= 1:
+            if len(resp.get('oa_locations') or []) <= 1:
                 return False, oa_status
 
         for oa_location in resp.get('oa_locations') or []:
-            landing_page = oa_location.get('url_for_landing_page', '')
+            landing_page = oa_location.get('url_for_landing_page') or ''
         # In case there's a handle, prefer the landing page URL over the PDF link
         # as the hdl URL will be converted to the hdl parameter.
             if 'hdl.handle.net' in landing_page:
@@ -344,7 +363,11 @@ def get_oa_link(paper, doi=None, only_unpaywall=True):
                 candidate_urls.append(landing_page.replace("/summary", "/download"))
         # T354472: Reduce chances of incorrect title matches on PMC
         # FIXME: Unpaywall removed the evidence field in 2025
-            if (landing_page.startswith("https://europepmc.org") or landing_page.startswith("https://www.ncbi.nlm.nih.gov/pmc/")) and oa_location.get("evidence") == "oa repository (via OAI-PMH title and first author match)" and int(resp.get("year", 2000)) < 2000:
+            if ((landing_page.startswith("https://europepmc.org")
+                    or pmc_argument.extract(landing_page)
+                    or pmc_argument.extract(oa_location.get('url') or ''))
+                    and oa_location.get("evidence") == "oa repository (via OAI-PMH title and first author match)"
+                    and int(resp.get("year", 2000)) < 2000):
                 continue
 
             if oa_location.get('url') and oa_location.get('host_type') != 'publisher':
@@ -362,11 +385,12 @@ def get_oa_link(paper, doi=None, only_unpaywall=True):
                     # Redirects to main page: fake status code, should be not found
                     continue
                 if not is_blacklisted(url):
-                    try:
-                        return url, "open"
-                    except NameError:
-                        # Probably we had no DOI to check Unpaywall for
-                        return url, None
+                    # Gold/hybrid status describes the publisher DOI, not
+                    # the selected repository link. Preserve it so callers
+                    # can mark the DOI free in addition to adding the link.
+                    if oa_status in ('gold', 'hybrid'):
+                        return url, oa_status
+                    return url, "open"
             except requests.exceptions.RequestException:
                 continue
 

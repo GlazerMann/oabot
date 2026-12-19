@@ -32,7 +32,7 @@ import codecs
 import re
 import datetime
 import jinja2
-from random import randint, random
+from random import randint, shuffle
 from requests_oauthlib import OAuth1
 import mwparserfromhell
 from difflib import HtmlDiff
@@ -130,6 +130,11 @@ def edit_wiki_page(page_name, content, access_token, summary=None, bot=False):
     r = requests.post('https://en.wikipedia.org/w/api.php', data=data,
             auth=auth)
     r.raise_for_status()
+    result = r.json()
+    if (not isinstance(result, dict) or 'error' in result
+            or not isinstance(result.get('edit'), dict)
+            or result['edit'].get('result') != 'Success'):
+        raise ValueError('MediaWiki did not confirm the edit')
 
 
 @app.route('/process')
@@ -194,35 +199,84 @@ def get_random_edit():
         return flask.redirect(
             flask.url_for('review_one_edit', name=page_name, edit=orig_hash))
 
-    return flask.redirect(flask.url_for('index'))
+    # Redirecting to index would send logged-in users straight back here.
+    return flask.render_template("index.html", username=flask.session.get('username'),
+                                 success='empty-cache')
 
-redirect_re = re.compile(r'#REDIRECT *\[\[(.*)\]\]')
+redirect_re = re.compile(r'\A\ufeff?\s*#redirect[ \t]*:?[ \t]*\[\[([^\]\r\n]+)\]\]',
+                         re.IGNORECASE)
+MAX_REDIRECTS = 10
+
+
+def redirect_target(text):
+    match = redirect_re.match(text)
+    if not match:
+        return None
+    # The section and display label are not part of the destination page title.
+    target = match.group(1).split('|', 1)[0].split('#', 1)[0].strip()
+    return target.lstrip(':').strip()
+
+
+def redirect_key(title):
+    # Normalize space/underscore aliases and MediaWiki's first-letter case.
+    title = ' '.join(title.replace('_', ' ').split())
+    return title[:1].upper() + title[1:]
 
 def get_random_proposed_edits():
-    for page_name in list_cache_contents():
-        # Randomly skip or pick the current one, about 1 % chance.
-        if random() > 0.01:
-            continue
+    try:
+        page_names = list(list_cache_contents())
+    except FileNotFoundError:
+        return None, []
 
+    # Shuffle candidate names, then stop at the first eligible page.
+    shuffle(page_names)
+    for page_name in page_names:
         cache_fname = "cache/"+to_cache_name(page_name)
-        with open(cache_fname, 'r') as f:
-            page_json = json.load(f)
-
-        proposed_edits = page_json.get('proposed_edits', [])
-        proposed_edits = [template_edit for template_edit in proposed_edits if (template_edit['classification'] != 'rejected')]
-        if proposed_edits and len(proposed_edits) > 0:
-            return page_name, proposed_edits
-        else:
+        try:
+            with open(cache_fname, 'r') as f:
+                page_json = json.load(f)
+        except FileNotFoundError:
+            # A concurrent editor may have removed the cache entry.
             continue
+        except (ValueError, OSError):
+            app.logger.warning('Unable to read cached page %s', page_name, exc_info=True)
+            continue
+
+        proposed_edits = page_json.get('proposed_edits', []) if isinstance(page_json, dict) else []
+        if not isinstance(proposed_edits, list):
+            continue
+        proposed_edits = [edit for edit in proposed_edits
+                          if isinstance(edit, dict) and edit.get('orig_hash')
+                          and edit.get('classification') != 'rejected']
+        if proposed_edits:
+            return page_name, proposed_edits
+
+    return None, []
 
 def get_proposed_edits(page_name, force, follow_redirects=True, only_doi=False):
-    # Get the page
-    text = main.get_page_over_api(page_name)
+    # Inspect redirects before reading or generating cached citation edits.
+    seen = set()
+    for redirects in range(MAX_REDIRECTS + 1):
+        key = redirect_key(page_name)
+        if key in seen:
+            raise InvalidUsage('Circular Wikipedia redirect')
+        seen.add(key)
 
-    # See if it's a redirect
-    redir = redirect_re.match(text)
-    if redir:
-        return get_proposed_edits(redir.group(1), force, False, only_doi)
+        text = main.get_page_over_api(page_name)
+        target = redirect_target(text)
+        if target is None:
+            break
+        if not follow_redirects:
+            return {
+                'proposed_edits': [],
+                'page_name': page_name,
+                'utcnow': str(datetime.datetime.utcnow()),
+            }
+        if not target:
+            raise InvalidUsage('Wikipedia redirect has no destination page')
+        if redirects == MAX_REDIRECTS:
+            raise InvalidUsage('Too many Wikipedia redirects')
+        page_name = target
 
     # See if we already have it cached
     cache_fname = "cache/"+to_cache_name(page_name)
@@ -305,15 +359,18 @@ def perform_edit():
     # Perform each edit
     new_text, change_made = make_new_wikicode(text, data, page_name)
 
-    # Remove the cache
+    # Save the page before discarding cached suggestions. A failed API
+    # request leaves the cache available for a retry.
+    if change_made:
+        access_token = flask.session.get('access_token', None)
+        edit_wiki_page(page_name, new_text, access_token, summary)
+
+    # Invalidate the cache on a successful save or when no change remains.
     cache_fname = "cache/"+to_cache_name(page_name)
     if os.path.isfile(cache_fname):
         os.remove(cache_fname)
 
-    # Save the page
     if change_made:
-        access_token = flask.session.get('access_token', None)
-        edit_wiki_page(page_name, new_text, access_token, summary)
         UserStats.increment_user(
             'en',
             flask.session.get('username', None),
@@ -377,7 +434,8 @@ def reject_edit():
             suggestion['classification'] = 'rejected'
         if suggestion['classification'] == 'rejected':
             num_rejections += 1
-    cache_fname = "cache/"+to_cache_name(page_name)
+    # The context may belong to a redirect destination, not the input title.
+    cache_fname = "cache/"+to_cache_name(context['page_name'])
     with open(cache_fname, 'w') as f:
         json.dump(context, f)
     if num_rejections == len(suggestions):
